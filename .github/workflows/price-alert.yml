@@ -1,0 +1,53 @@
+name: 整点价位提醒 (TQQQ + BZ)
+
+on:
+  schedule:
+    # 每5分钟运行一次（GitHub Actions 最小间隔）
+    - cron: '*/5 * * * *'
+    # 美股交易时间内（美东 9:30-16:00，对应北京 21:30-04:00 次日）
+    - cron: '30-59/5 21 * * 1-5'
+    - cron: '*/5 22-23 * * 1-5'
+    - cron: '*/5 0-3 * * 1-5'
+    - cron: '0-59/5 4 * * 1-5'
+  workflow_dispatch:  # 允许手动触发
+
+jobs:
+  alert:
+    runs-on: ubuntu-latest
+    timeout-minutes: 5
+
+    permissions:
+      contents: write  # 用于提交 state.json
+
+    steps:
+      - name: 检出代码
+        uses: actions/checkout@v4
+        with:
+          fetch-depth: 1
+
+      - name: 安装 Python
+        uses: actions/setup-python@v5
+        with:
+          python-version: '3.11'
+
+      - name: 安装依赖
+        run: pip install yfinance
+
+      - name: 运行价格监控
+        working-directory: .workbuddy/产物/整点监控
+        run: python price_alert.py
+        env:
+          QQ_SMTP_USER: ${{ secrets.QQ_SMTP_USER }}
+          QQ_SMTP_PASS: ${{ secrets.QQ_SMTP_PASS }}
+          ALERT_TO: ${{ secrets.ALERT_TO }}
+
+      - name: 提交 state.json（如有变更）
+        if: success()
+        run: |
+          git config user.name "Crude Oil Alert Bot"
+          git config user.email "bot@alert.local"
+          git add .workbuddy/产物/整点监控/state.json
+          git diff --cached --quiet || (
+            git commit -m "chore: update price state [skip ci]" &&
+            git push
+          )
