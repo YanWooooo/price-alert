@@ -1,50 +1,58 @@
-name: 整点价位提醒 (TQQQ + BZ)
+name: 整点价位提醒 (TQQQ + 布伦特)
 
 on:
   schedule:
-    # 每5分钟运行一次（GitHub Actions 最小间隔）
+    # 每5分钟运行（GitHub Actions 最小间隔）
     - cron: '*/5 * * * *'
-    # 美股交易时间内（美东 9:30-16:00，对应北京 21:30-04:00 次日）
-    - cron: '30-59/5 21 * * 1-5'
-    - cron: '*/5 22-23 * * 1-5'
-    - cron: '*/5 0-3 * * 1-5'
-    - cron: '0-59/5 4 * * 1-5'
-  workflow_dispatch:  # 允许手动触发
+  workflow_dispatch:
 
 jobs:
   alert:
     runs-on: ubuntu-latest
-    timeout-minutes: 5
+    timeout-minutes: 3
 
     permissions:
-      contents: write  # 用于提交 state.json
+      contents: write
 
     steps:
       - name: 检出代码
         uses: actions/checkout@v4
-        with:
-          fetch-depth: 1
 
       - name: 安装 Python
         uses: actions/setup-python@v5
         with:
           python-version: '3.11'
 
-      - name: 安装依赖
-        run: pip install yfinance
+      - name: 获取 TQQQ 价格
+        id: tqqq
+        run: |
+          PRICE=$(curl -sS --max-time 8 \
+            "https://query1.finance.yahoo.com/v8/finance/chart/TQQQ?interval=1m&range=1d" \
+            | python3 -c "import sys,json; d=json.load(sys.stdin); print(d['chart']['result'][0]['meta']['regularMarketPrice'])")
+          echo "price=$PRICE" >> $GITHUB_OUTPUT
+          echo "TQQQ = $PRICE"
+
+      - name: 获取布伦特原油价格
+        id: bz
+        run: |
+          PRICE=$(curl -sS --max-time 8 \
+            "https://query1.finance.yahoo.com/v8/finance/chart/BZ=F?interval=1m&range=1d" \
+            | python3 -c "import sys,json; d=json.load(sys.stdin); print(d['chart']['result'][0]['meta']['regularMarketPrice'])")
+          echo "price=$PRICE" >> $GITHUB_OUTPUT
+          echo "布伦特原油 = $PRICE"
 
       - name: 运行价格监控
         working-directory: .workbuddy/产物/整点监控
-        run: python price_alert.py
+        run: python price_alert.py --tqqq=${{ steps.tqqq.outputs.price }} --bz=${{ steps.bz.outputs.price }}
         env:
           QQ_SMTP_USER: ${{ secrets.QQ_SMTP_USER }}
           QQ_SMTP_PASS: ${{ secrets.QQ_SMTP_PASS }}
           ALERT_TO: ${{ secrets.ALERT_TO }}
 
-      - name: 提交 state.json（如有变更）
+      - name: 提交 state.json
         if: success()
         run: |
-          git config user.name "Crude Oil Alert Bot"
+          git config user.name "Price Alert Bot"
           git config user.email "bot@alert.local"
           git add .workbuddy/产物/整点监控/state.json
           git diff --cached --quiet || (
