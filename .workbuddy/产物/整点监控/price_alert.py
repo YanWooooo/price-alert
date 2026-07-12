@@ -1,47 +1,43 @@
 """
-整点价位提醒：TQQQ + 布伦特原油(BZ)
-每5分钟检查一次，价格跨越整数关口时通过QQ邮箱发送提醒。
+整点价位提醒：TQQQ + 布伦特原油
+数据由 curl 从 Yahoo Finance API 拉取，Python 只做点位判断和邮件发送。
 
-使用方式：
-  python price_alert.py
+使用方式（GitHub Actions）：
+  python price_alert.py --tqqq=85.23 --bz=71.45
+  python price_alert.py --init   # 仅初始化 state，不报警
 
-环境变量（在 GitHub Actions Secrets 中配置）：
-  QQ_SMTP_USER: QQ邮箱地址（如 920780502@qq.com）
-  QQ_SMTP_PASS: QQ邮箱 SMTP 授权码（非密码）
+环境变量：
+  QQ_SMTP_USER: QQ邮箱地址
+  QQ_SMTP_PASS: QQ邮箱 SMTP 授权码
   ALERT_TO:     接收提醒的邮箱（默认同 QQ_SMTP_USER）
 """
 
 import os
+import sys
 import json
 import smtplib
+import argparse
 from email.mime.text import MIMEText
 from email.mime.multipart import MIMEMultipart
 from datetime import datetime
 import math
 
-try:
-    import yfinance as yf
-except ImportError:
-    import subprocess
-    import sys
-    subprocess.check_call([sys.executable, "-m", "pip", "install", "yfinance"])
-    import yfinance as yf
-
 # ---------- 配置 ----------
+
 SYMBOLS = {
-    "TQQQ": "TQQQ",
-    "布伦特原油": "BZ=F",
+    "TQQQ":      ("TQQQ",      "--tqqq"),
+    "布伦特原油": ("BZ=F",      "--bz"),
 }
 
-STATE_FILE = os.path.join(os.path.dirname(__file__), "state.json")
+STATE_FILE = os.path.join(os.path.dirname(os.path.abspath(__file__)), "state.json")
 
 SMTP_SERVER = "smtp.qq.com"
 SMTP_PORT = 465
 
-# ---------- 函数 ----------
+
+# ---------- 工具函数 ----------
 
 def load_state():
-    """加载上次整点位记录"""
     try:
         with open(STATE_FILE, "r", encoding="utf-8") as f:
             return json.load(f)
@@ -50,49 +46,32 @@ def load_state():
 
 
 def save_state(state):
-    """保存整点位记录"""
     with open(STATE_FILE, "w", encoding="utf-8") as f:
         json.dump(state, f, ensure_ascii=False, indent=2)
 
 
-def get_prices():
-    """获取 TQQQ 和布伦特原油实时价"""
-    results = {}
-    all_symbols = list(SYMBOLS.values())
-    tickers = yf.Tickers(" ".join(all_symbols))
-
-    current_time = datetime.now()
-
-    for name, code in SYMBOLS.items():
-        try:
-            ticker = tickers.tickers[code]
-            # 获取最近一次交易价格
-            info = ticker.fast_info
-            price = info.get("lastPrice") or info.get("regularMarketPrice") or info.get("previousClose")
-            if price is None:
-                # fallback: 用 history
-                hist = ticker.history(period="1d", interval="1m")
-                if not hist.empty:
-                    price = float(hist["Close"].iloc[-1])
-            if price:
-                results[name] = {
-                    "price": round(float(price), 2),
-                    "code": code,
-                    "time": current_time.strftime("%Y-%m-%d %H:%M"),
-                }
-        except Exception as e:
-            print(f"[ERROR] 获取 {name} ({code}) 失败: {e}")
-
-    return results
-
-
 def get_whole_number(price):
-    """取整（向下取整，TQQQ价位用整数，BZ也用整数）"""
     return int(math.floor(price))
 
 
+def build_alert_body(alerts):
+    now = datetime.now().strftime("%Y-%m-%d %H:%M")
+    lines = [
+        f"📊 整点价位提醒 — {now}",
+        "─" * 42,
+    ]
+    for a in alerts:
+        direction = "📈 上破" if a["price"] > a["old_whole"] else "📉 下破"
+        lines.append(f"")
+        lines.append(f"  【{a['name']}】{direction} ${a['whole']}")
+        lines.append(f"  从 ${a['old_whole']} → ${a['whole']}，现价 ${a['price']:.2f}")
+        lines.append(f"")
+    lines.append("─" * 42)
+    lines.append("下次检查: 约5分钟后")
+    return "\n".join(lines)
+
+
 def send_email(subject, body):
-    """通过QQ邮箱SMTP发送提醒"""
     user = os.environ.get("QQ_SMTP_USER")
     password = os.environ.get("QQ_SMTP_PASS")
     to_addr = os.environ.get("ALERT_TO", user)
@@ -118,39 +97,51 @@ def send_email(subject, body):
         return False
 
 
-def build_alert_body(alerts):
-    """构建提醒邮件正文"""
-    now = datetime.now().strftime("%Y-%m-%d %H:%M")
-    lines = [f"⏰ 整点价位提醒 — {now}", "-" * 30]
-    for a in alerts:
-        direction = "上破" if a["price"] > a["old_whole"] else "下破"
-        lines.append(f"{a['name']}({a['code']}): {direction} ${a['whole']}，现价 ${a['price']}")
-    return "\n".join(lines)
-
-
 # ---------- 主逻辑 ----------
 
 def main():
-    state = load_state()
-    prices = get_prices()
-    alerts = []
+    parser = argparse.ArgumentParser()
+    parser.add_argument("--tqqq", type=float, help="TQQQ 当前价格")
+    parser.add_argument("--bz", type=float, help="布伦特原油当前价格")
+    parser.add_argument("--init", action="store_true", help="初始化模式：只写入 state，不报警")
+    args = parser.parse_args()
 
-    for name, data in prices.items():
-        price = data["price"]
+    prices = {}
+    if args.tqqq is not None:
+        prices["TQQQ"] = args.tqqq
+    if args.bz is not None:
+        prices["布伦特原油"] = args.bz
+
+    if not prices:
+        print("[ERROR] 未提供任何价格，请使用 --tqqq=X.XX --bz=X.XX")
+        sys.exit(1)
+
+    state = load_state()
+
+    # --init 模式：写入初始状态，不发邮件
+    if args.init:
+        for name, price in prices.items():
+            state[name] = get_whole_number(price)
+            print(f"[INIT] {name}: ${price}，初始点位 = {state[name]}")
+        save_state(state)
+        print("[OK] 初始化完成")
+        return
+
+    # 正常模式：检测跨越整点
+    alerts = []
+    for name, price in prices.items():
         current_whole = get_whole_number(price)
         last_whole = state.get(name)
 
-        # 首次运行：只记录，不报警
         if last_whole is None:
             state[name] = current_whole
-            print(f"[INIT] {name}: ${price}，初始整点位 = {current_whole}")
+            print(f"[INIT] {name}: ${price}，初始点位 = {current_whole}")
             continue
 
-        # 跨越整点
         if current_whole != last_whole:
             alerts.append({
                 "name": name,
-                "code": data["code"],
+                "code": SYMBOLS[name][0],
                 "price": price,
                 "whole": current_whole,
                 "old_whole": last_whole,
@@ -161,7 +152,11 @@ def main():
             print(f"[OK] {name}: ${price}，仍在 {current_whole} 区间")
 
     if alerts:
-        subject = f"📊 整点提醒: {' / '.join(f'{a[\"name\"]}${a[\"whole\"]}' for a in alerts)}"
+        subject_parts = []
+        for a in alerts:
+            direction = "↑" if a["price"] > a["old_whole"] else "↓"
+            subject_parts.append(f"{a['name']}{direction}${a['whole']}")
+        subject = f"📊 触发: {' | '.join(subject_parts)}"
         body = build_alert_body(alerts)
         send_email(subject, body)
 
